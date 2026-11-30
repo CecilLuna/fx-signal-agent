@@ -8,7 +8,8 @@ Strategy "pullback + session" (chosen by backtest; see improve.py):
   2. Pullback - BUY when 1H RSI < 40 (dip in an uptrend)
                 SELL when 1H RSI > 60 (bounce in a downtrend)
   3. Session  - only signals from 1H candles starting 07:00-15:00 London time
-  4. Exit     - stop loss 1.5 x ATR(1H), one take profit at 1.5R
+  4. News     - skip if any of the last 3 1H candles was a spike (range > 2.5 x ATR)
+  5. Exit     - stop loss 1.5 x ATR(1H), one take profit at 1.5R
 
 Backtest (Feb 2024 - Nov 2026, spread included): GBPJPY ~ +0.15R/trade, EURJPY ~ 0R.
 EURJPY alerts are therefore marked INFO ONLY. Not proven - forward-test on a demo account.
@@ -39,6 +40,7 @@ SYMBOLS = {"GBPJPY": ("GBPJPY=X", True), "EURJPY": ("EURJPY=X", False)}
 RSI_BUY_BELOW, RSI_SELL_ABOVE = 40, 60
 SESSION_HOURS = range(7, 16)  # London time, start hour of the closed 1H candle
 SL_ATR, TP_R = 1.5, 1.5
+SPIKE_ATR, SPIKE_LOOKBACK = 2.5, 3  # news filter: skip if a 1H candle > 2.5x ATR in the last 3 hours
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_signals.json")
 
 
@@ -76,6 +78,9 @@ def indicators(df):
     c = df["Close"]
     h = df.copy()
     h["rsi"], h["atr"] = rsi(c), atr(df)
+    # news proxy: a candle whose range is > SPIKE_ATR x the previous ATR
+    spike = (df["High"] - df["Low"]) > SPIKE_ATR * h["atr"].shift(1)
+    h["recent_spike"] = spike.rolling(SPIKE_LOOKBACK, min_periods=1).max().astype(bool)
     # 4H EMAs, using the 4H candle in progress at each 1H close
     bucket = df.index.floor("4h")
     h4_close = c.groupby(bucket).last()
@@ -96,15 +101,17 @@ def analyse(name, ticker, tradeable):
     up = a["e50_4h"] > a["e200_4h"] and price > a["e200_4h"] and price > a["d_ema50"]
     dn = a["e50_4h"] < a["e200_4h"] and price < a["e200_4h"] and price < a["d_ema50"]
     in_session = ts.hour in SESSION_HOURS
+    calm = not a["recent_spike"]
 
     reasons = [f"Trend: {'UP' if up else 'DOWN' if dn else 'unclear'} (4H EMA50/200 + daily EMA50)",
                f"1H RSI {a['rsi']:.0f}",
-               f"Candle {ts:%H:%M} London - {'in' if in_session else 'outside'} London/NY session"]
+               f"Candle {ts:%H:%M} London - {'in' if in_session else 'outside'} London/NY session",
+               "No news spike in last 3h" if calm else "News spike in last 3h - standing aside"]
     signal = "NO TRADE"
-    if in_session and up and a["rsi"] < RSI_BUY_BELOW:
+    if in_session and calm and up and a["rsi"] < RSI_BUY_BELOW:
         signal = "BUY"
         reasons.append(f"Pullback in uptrend (RSI < {RSI_BUY_BELOW})")
-    elif in_session and dn and a["rsi"] > RSI_SELL_ABOVE:
+    elif in_session and calm and dn and a["rsi"] > RSI_SELL_ABOVE:
         signal = "SELL"
         reasons.append(f"Bounce in downtrend (RSI > {RSI_SELL_ABOVE})")
 
