@@ -1,8 +1,17 @@
 #!/usr/bin/env python3
 """
-EURJPY / GBPJPY signal agent.
-Scans 4H (trend) + 1H (entry) charts and prints BUY / SELL / NO TRADE signals
-with entry, stop loss and take profit levels.
+GBPJPY / EURJPY pullback signal agent.
+
+Strategy "pullback + session" (chosen by backtest; see improve.py):
+  1. Trend   - BUY:  4H EMA50 > EMA200, price > 4H EMA200 and price > daily EMA50
+               SELL: the opposite
+  2. Pullback - BUY when 1H RSI < 40 (dip in an uptrend)
+                SELL when 1H RSI > 60 (bounce in a downtrend)
+  3. Session  - only signals from 1H candles starting 07:00-15:00 London time
+  4. Exit     - stop loss 1.5 x ATR(1H), one take profit at 1.5R
+
+Backtest (Feb 2024 - Nov 2026, spread included): GBPJPY ~ +0.15R/trade, EURJPY ~ 0R.
+EURJPY alerts are therefore marked INFO ONLY. Not proven - forward-test on a demo account.
 
 Usage:
   python signal_agent.py                   # scan once
@@ -21,11 +30,15 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 
+import numpy as np
 import pandas as pd
 import yfinance as yf
 
-SYMBOLS = {"EURJPY": "EURJPY=X", "GBPJPY": "GBPJPY=X"}
-MIN_SCORE = 70
+# pair -> (Yahoo ticker, tradeable?)
+SYMBOLS = {"GBPJPY": ("GBPJPY=X", True), "EURJPY": ("EURJPY=X", False)}
+RSI_BUY_BELOW, RSI_SELL_ABOVE = 40, 60
+SESSION_HOURS = range(7, 16)  # London time, start hour of the closed 1H candle
+SL_ATR, TP_R = 1.5, 1.5
 STATE_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_signals.json")
 
 
@@ -46,72 +59,71 @@ def atr(df, n=14):
     return tr.ewm(alpha=1 / n, adjust=False).mean()
 
 
-def add_indicators(df):
-    df = df.copy()
-    c = df["Close"]
-    df["ema20"], df["ema50"], df["ema200"] = ema(c, 20), ema(c, 50), ema(c, 200)
-    df["rsi"] = rsi(c)
-    macd = ema(c, 12) - ema(c, 26)
-    df["macd_hist"] = macd - ema(macd, 9)
-    df["atr"] = atr(df)
-    return df
-
-
 def fetch(ticker):
-    df = yf.download(ticker, period="60d", interval="1h", progress=False, auto_adjust=False)
+    df = yf.download(ticker, period="365d", interval="1h", progress=False, auto_adjust=False)
     if df.empty:
         raise RuntimeError(f"No data for {ticker}")
     if isinstance(df.columns, pd.MultiIndex):
         df.columns = df.columns.get_level_values(0)
     df = df[["Open", "High", "Low", "Close"]].dropna()
-    h4 = df.resample("4h").agg({"Open": "first", "High": "max", "Low": "min", "Close": "last"}).dropna()
-    return add_indicators(df.iloc[:-1]), add_indicators(h4)
+    if df.index.tz is None:
+        df.index = df.index.tz_localize("UTC")
+    return df.tz_convert("Europe/London").iloc[:-1]  # drop the candle still forming
 
 
-def analyse(name, ticker):
-    h1, h4 = fetch(ticker)
-    a, b = h1.iloc[-1], h4.iloc[-1]
-    price = a["Close"]
+def indicators(df):
+    """Same calculations as the backtest (backtest.py / improve.py)."""
+    c = df["Close"]
+    h = df.copy()
+    h["rsi"], h["atr"] = rsi(c), atr(df)
+    # 4H EMAs, using the 4H candle in progress at each 1H close
+    bucket = df.index.floor("4h")
+    h4_close = c.groupby(bucket).last()
+    for n in (50, 200):
+        prev = ema(h4_close, n).shift(1).reindex(bucket).to_numpy()
+        k = 2 / (n + 1)
+        h[f"e{n}_4h"] = np.where(np.isnan(prev), c.to_numpy(), c.to_numpy() * k + prev * (1 - k))
+    # yesterday's daily EMA50
+    d_close = c.resample("1D").last().dropna()
+    h["d_ema50"] = ema(d_close, 50).shift(1).reindex(df.index.floor("1D")).to_numpy()
+    return h
 
-    if b["ema50"] > b["ema200"] and b["Close"] > b["ema200"]:
-        bias = "BUY"
-    elif b["ema50"] < b["ema200"] and b["Close"] < b["ema200"]:
-        bias = "SELL"
-    else:
-        bias = None
 
-    reasons, score = [], 0
-    if bias:
-        long = bias == "BUY"
-        score += 30
-        reasons.append(f"4H trend {'up' if long else 'down'} (EMA50 {'>' if long else '<'} EMA200)")
-        checks = [
-            (a["ema20"] > a["ema50"] if long else a["ema20"] < a["ema50"], 20, "1H EMA20/50 aligned"),
-            (a["macd_hist"] > 0 if long else a["macd_hist"] < 0, 20, "1H MACD momentum aligned"),
-            (50 < a["rsi"] < 70 if long else 30 < a["rsi"] < 50, 15, f"1H RSI {a['rsi']:.0f} in momentum zone"),
-            (abs(price - a["ema20"]) <= a["atr"], 15, "price near EMA20 (pullback entry)"),
-        ]
-        for ok, pts, why in checks:
-            if ok:
-                score += pts
-                reasons.append(why)
+def analyse(name, ticker, tradeable):
+    h = indicators(fetch(ticker))
+    a = h.iloc[-1]
+    price, ts = a["Close"], h.index[-1]
+    up = a["e50_4h"] > a["e200_4h"] and price > a["e200_4h"] and price > a["d_ema50"]
+    dn = a["e50_4h"] < a["e200_4h"] and price < a["e200_4h"] and price < a["d_ema50"]
+    in_session = ts.hour in SESSION_HOURS
 
-    signal = bias if bias and score >= MIN_SCORE else "NO TRADE"
-    result = {"symbol": name, "signal": signal, "score": score, "price": round(price, 3), "reasons": reasons}
+    reasons = [f"Trend: {'UP' if up else 'DOWN' if dn else 'unclear'} (4H EMA50/200 + daily EMA50)",
+               f"1H RSI {a['rsi']:.0f}",
+               f"Candle {ts:%H:%M} London - {'in' if in_session else 'outside'} London/NY session"]
+    signal = "NO TRADE"
+    if in_session and up and a["rsi"] < RSI_BUY_BELOW:
+        signal = "BUY"
+        reasons.append(f"Pullback in uptrend (RSI < {RSI_BUY_BELOW})")
+    elif in_session and dn and a["rsi"] > RSI_SELL_ABOVE:
+        signal = "SELL"
+        reasons.append(f"Bounce in downtrend (RSI > {RSI_SELL_ABOVE})")
+
+    result = {"symbol": name, "signal": signal, "price": round(price, 3), "tradeable": tradeable,
+              "reasons": reasons}
     if signal != "NO TRADE":
-        risk = 1.5 * a["atr"]
+        risk = SL_ATR * a["atr"]
         d = 1 if signal == "BUY" else -1
         result.update(entry=round(price, 3), stop_loss=round(price - d * risk, 3),
-                      tp1=round(price + d * 1.5 * risk, 3), tp2=round(price + d * 3 * risk, 3))
-    elif not bias:
-        reasons.append("4H trend unclear (price/EMAs mixed) - stay out")
+                      take_profit=round(price + d * TP_R * risk, 3), risk_pips=round(risk * 100, 1))
     return result
 
 
 def fmt(r):
-    lines = [f"{r['symbol']}: {r['signal']}  (score {r['score']}/100, price {r['price']})"]
+    tag = "" if r["tradeable"] else "  [INFO ONLY - no tested edge]"
+    lines = [f"{r['symbol']}: {r['signal']}  (price {r['price']}){tag}"]
     if "entry" in r:
-        lines.append(f"  Entry {r['entry']} | SL {r['stop_loss']} | TP1 {r['tp1']} | TP2 {r['tp2']}")
+        lines.append(f"  Entry {r['entry']} | SL {r['stop_loss']} | TP {r['take_profit']}  "
+                     f"(risk {r['risk_pips']} pips)")
     lines += [f"  - {x}" for x in r["reasons"]]
     return "\n".join(lines)
 
@@ -141,15 +153,16 @@ def load_state():
 def scan():
     state = load_state()
     print(f"\n=== Scan {datetime.now(timezone.utc):%Y-%m-%d %H:%M} UTC ===")
-    for name, ticker in SYMBOLS.items():
+    for name, (ticker, tradeable) in SYMBOLS.items():
         try:
-            r = analyse(name, ticker)
+            r = analyse(name, ticker, tradeable)
         except Exception as e:
             print(f"{name}: error - {e}")
             continue
         print(fmt(r))
         if r["signal"] != "NO TRADE" and state.get(name) != r["signal"]:
-            telegram("🔔 " + fmt(r))
+            icon = "🔔" if tradeable else "ℹ️"
+            telegram(f"{icon} {fmt(r)}\n\nAlready in a {name} trade? Ignore this alert.")
         state[name] = r["signal"]
     with open(STATE_FILE, "w") as f:
         json.dump(state, f)
